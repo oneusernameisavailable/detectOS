@@ -46,7 +46,7 @@ B06~_os_redact~reverse the value sort to shortest-first (longest no longer wins)
 # --- C: _os_file_ok — DoS bound and symlink policy ----------------------------
 C01~_os_file_ok~reject symlinks again (old policy)~symlink|systemd-style~    [ -f "$f" ] && [ -r "$f" ] || return 1~    [ -f "$f" ] && [ -r "$f" ] || return 1; [ -L "$f" ] && return 1~
 C02~_os_file_ok~raise the byte cap 262144 -> 1GiB~cap|oversize|R18-C2~max="${2:-262144}"~max="${2:-1073741824}"~
-C03~_os_file_ok~reject empty files instead of allowing them~empty|0-byte|absent|defer~bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1~bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1; [ -n "$bytes" ] || return 1
+C03~_os_file_ok~reject empty files instead of allowing them~empty|0-byte|absent|defer~    [ -f "$f" ] && [ -r "$f" ] || return 1~    [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ] || return 1
 
 # --- D: ladder ordering and trust levels --------------------------------------
 D01~_os_read_os_release~stop resetting identity on the /usr/lib takeover~ID-less|usr-lib|paternity|mix~_os_parse_os_release_file "$f_u" reset~_os_parse_os_release_file "$f_u"~
