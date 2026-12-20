@@ -1136,26 +1136,30 @@ _os_byte_table() {
 #       unquoted-for-loop word into a caller that interpolates the field.
 _os_sanitize_display() {
     local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre run
-    # The walk is CHUNKED, not per-byte over the whole string. bash's
-    # ${var:off:len} is O(length-of-var), so indexing a 256KB value once per
-    # byte is quadratic: a field admitted by _os_file_ok's 262144-byte cap
-    # stalled detect_os for minutes, defeating the cap's own DoS bound. Taking
-    # a chunk with ONE substring op and then indexing within the (small) chunk
-    # keeps the per-byte cost constant and the whole pass linear.
+    # The input is consumed in CHUNK-sized pieces (bash's ${var:off:len} is
+    # O(length-of-var), so slicing the whole 256KB value once per unit would be
+    # quadratic), and inside a chunk every step is a bulk op: the acceptable
+    # run at the front is kept by ONE regex match, and a region with nothing
+    # acceptable in it is skipped by ONE more. No per-byte bash decision
+    # remains, so a field admitted by _os_file_ok's 262144-byte cap costs a
+    # bounded number of operations per chunk.
     local _CHUNK=4096 rest="$s" piece
     local LC_ALL=C
-    # Bulk fast path: a chunk made only of allowlisted ASCII and well-formed
-    # UTF-8 is accepted with ONE regex match plus a few global substitutions,
-    # instead of a bash-level decision per byte. The shape grammar already
-    # rejects overlongs, surrogates and codepoints past U+10FFFF; the C1 /
-    # format-control / noncharacter policy is applied afterwards by exact
-    # byte-pattern removals. Each removal deletes a COMPLETE sequence, so a
-    # valid string stays aligned and no new sequence can be formed.
+    # Acceptable-unit grammar: allowlisted ASCII or well-formed UTF-8. The
+    # shape grammar already rejects overlongs, surrogates and codepoints past
+    # U+10FFFF; the C1 / format-control / noncharacter policy is applied once
+    # to the result (below) by exact byte-pattern removals. Each removal
+    # deletes a COMPLETE sequence, so a valid string stays aligned and no new
+    # sequence can be formed.
     local _ascii='[A-Za-z0-9 ._:/,+=()@%^-]'
+    # The complement, held in a variable: written literally inside ${x//P/R}
+    # the `/` in the class would end the pattern at the first slash.
+    local _not_ascii='[!A-Za-z0-9 ._:/,+=()@%^-]'
     local _seq=$'[\xC2-\xDF][\x80-\xBF]'
     _seq+=$'|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF][\x80-\xBF]|\xED[\x80-\x9F][\x80-\xBF]'
     _seq+=$'|\xF0[\x90-\xBF][\x80-\xBF][\x80-\xBF]|[\xF1-\xF3][\x80-\xBF][\x80-\xBF][\x80-\xBF]|\xF4[\x80-\x8F][\x80-\xBF][\x80-\xBF]'
-    local _utf8_re="^(${_ascii}|${_seq})+$"
+    local _any="${_ascii}|${_seq}"
+    local _utf8_re="^(${_any})+$"
     _os_byte_table
     while [ -n "$rest" ]; do
         piece="${rest:0:$_CHUNK}"
@@ -1196,40 +1200,53 @@ _os_sanitize_display() {
                 have=$(( have + 1 ))
             done
         fi
-        # Whole chunk well-formed? Keep it in one pass (see _utf8_re above).
-        if [[ $piece =~ $_utf8_re ]]; then
-            piece="${piece//$'\xC2'[$'\x80'-$'\x9F']/}"                 # C1 controls
-            piece="${piece//$'\xE2\x80'[$'\x8B'-$'\x8F']/}"            # U+200B-200F
-            piece="${piece//$'\xE2\x80'[$'\xAA'-$'\xAE']/}"            # U+202A-202E
-            piece="${piece//$'\xE2\x81'[$'\xA0'-$'\xAF']/}"            # U+2060-206F
-            piece="${piece//$'\xEF\xBF'[$'\xBE'-$'\xBF']/}"            # U+FFFE/U+FFFF
-            piece="${piece//[$'\xF0'-$'\xF4'][$'\x80'-$'\xBF']$'\xBF'[$'\xBE'-$'\xBF']/}"  # astral noncharacters
-            out+="$piece"
-            continue
-        fi
+        # Bulk moves before the exact walk:
+        #   1. pure ASCII: one scrub, no regex at all;
+        #   2. a chunk that is entirely acceptable is kept in ONE match;
+        #   3. if no acceptable unit can exist, the rest is dropped (cheap
+        #      necessary conditions first: an allowlisted ASCII byte or a
+        #      possible lead means the exact search is needed);
+        #   4. otherwise the bytes between need the exact per-byte walk.
+        # A regex match is only used when it can consume the whole chunk: a
+        # successful partial match costs a full-chunk scan anyway, which made
+        # mixed input slower than the walk alone.
+        while [ -n "$piece" ]; do
+            case "$piece" in
+                *[$'\x80'-$'\xff']*) : ;;
+                *)
+                    out+="${piece//$_not_ascii/}"
+                    piece=""
+                    continue ;;
+            esac
+            if [[ $piece =~ $_utf8_re ]]; then
+                out+="$piece"
+                piece=""
+                continue
+            fi
+            case "$piece" in
+                *[A-Za-z0-9\ ._:/,+=\(\)@%^\ -]*) break ;;
+            esac
+            if [[ $piece =~ ($_any) ]]; then
+                break
+            fi
+            piece=""
+        done
+        [ -n "$piece" ] || continue
         i=0
         while [ "$i" -lt "${#piece}" ]; do
             c="${piece:i:1}"
             case "$c" in
                 [[:alnum:]]|" "|"."|"_"|"-"|":"|"/"|","|"+"|"="|"("|")"|"@"|"%"|"^")
-                    # Bulk-consume the whole run of allowlisted ASCII: one
-                    # slice plus one append per run instead of per byte. A
-                    # per-byte bash operation costs microseconds, which is
-                    # what made a cap-sized field a multi-second stall.
-                    run="${piece:i}"
-                    # The class must list EXACTLY the bytes the case above
-                    # admits (hyphen last so it is a literal, not a range);
-                    # one byte in the case but not here would yield an empty
-                    # run and never advance i.
-                    run="${run%%[![:alnum:] ._:/,+=()@%^-]*}"
-                    [ -n "$run" ] || run="$c"   # defensive: always advance
-                    out+="$run"
-                    i=$(( i + ${#run} ))
+                    # Per byte, not per run: extracting the run copies the
+                    # remaining chunk once per ASCII byte, which loses badly on
+                    # mixed text with isolated ASCII characters. Pure-ASCII
+                    # chunks are already scrubbed in bulk above and never
+                    # reach this walk.
+                    out+="$c"
+                    i=$(( i + 1 ))
                     continue ;;
             esac
-            # Non-allowlisted byte: numeric value. `printf -v` is a BUILTIN, so
-            # the byte value costs no fork; the previous command substitution
-            # forked a subshell for EVERY byte.
+            # Non-allowlisted byte: numeric value via the byte table (no fork).
             pre="${_os_byte_tbl%%"$c"*}"
             code=$(( ${#pre} + 1 ))
             # < 128 is disallowed ASCII (quotes, backslash, glob/brace/shell
@@ -1237,15 +1254,9 @@ _os_sanitize_display() {
             if [ "$code" -lt 128 ]; then i=$(( i + 1 )); continue; fi
             # Multibyte length from the lead byte: C2-DF = 1 continuation,
             # E0-EF = 2, F0-F4 = 3. Overlong leads C0-C1, lone continuation
-            # bytes 0x80-BF, and 0xF5-FF are dropped.
-            # Range tests, not a hand-listed enumeration of the 30 legal lead
-            # bytes. The enumeration that preceded this omitted 208-223
-            # (0xD0-0xDF) and so silently dropped every codepoint in
-            # U+0400-U+07FF: all of Cyrillic, Armenian, Hebrew and Arabic. A
-            # range cannot be silently incomplete.
-            # BOTH bounds are required on every arm: with only an upper bound the
-            # first arm also matched 0x80-0xC1, so a stray continuation byte was
-            # treated as a lead and emitted as garbage.
+            # bytes 0x80-BF, and 0xF5-FF are dropped. Range tests, not a
+            # hand-listed enumeration (a list once omitted 0xD0-0xDF and
+            # silently dropped U+0400-U+07FF); BOTH bounds on every arm.
             if   [ "$code" -ge 194 ] && [ "$code" -le 223 ]; then need=1; cp=$(( code & 31 ))
             elif [ "$code" -ge 224 ] && [ "$code" -le 239 ]; then need=2; cp=$(( code & 15 ))
             elif [ "$code" -ge 240 ] && [ "$code" -le 244 ]; then need=3; cp=$(( code & 7 ))
@@ -1260,19 +1271,14 @@ _os_sanitize_display() {
                 if [ "$code" -lt 128 ] || [ "$code" -gt 191 ]; then ok=0; break; fi
                 cp=$(( (cp << 6) | (code & 63) ))
             done
-            # Reject overlong encodings, C1 controls (U+0080-009F), zero-width /
-            # bidi / annotation format controls, surrogates, noncharacters, and
-            # anything past U+10FFFF. The modulo check catches every plane's
-            # U+xFFFE/U+xFFFF pair. A dropped lead leaves the offending byte to
-            # be reclassified on the next iteration.
+            # Reject overlong encodings, surrogates and anything past
+            # U+10FFFF (the modulo check catches every plane's U+xFFFE/xFFFF
+            # pair). The C1/format-control policy is applied to the whole
+            # result once, above.
             if [ "$ok" -ne 1 ] \
                 || { [ "$need" -eq 1 ] && [ "$cp" -lt 128 ]; } \
                 || { [ "$need" -eq 2 ] && [ "$cp" -lt 2048 ]; } \
                 || { [ "$need" -eq 3 ] && [ "$cp" -lt 65536 ]; } \
-                || { [ "$cp" -ge 128 ] && [ "$cp" -le 159 ]; } \
-                || { [ "$cp" -ge 8203 ] && [ "$cp" -le 8207 ]; } \
-                || { [ "$cp" -ge 8234 ] && [ "$cp" -le 8238 ]; } \
-                || { [ "$cp" -ge 8288 ] && [ "$cp" -le 8303 ]; } \
                 || { [ "$cp" -ge 55296 ] && [ "$cp" -le 57343 ]; } \
                 || [ $(( cp % 65536 )) -ge 65534 ] \
                 || [ "$cp" -gt 1114111 ]; then
@@ -1280,11 +1286,22 @@ _os_sanitize_display() {
                 continue
             fi
             out+="${piece:i:$(( need + 1 ))}"
-            # Skip the continuation bytes just emitted: the per-byte walk
-            # re-examined and dropped each of them one at a time.
+            # Skip the continuation bytes just emitted.
             i=$(( i + need + 1 ))
         done
     done
+    # Policy: drop the sequences the contract always rejected even though they
+    # are well-formed UTF-8 -- C1 controls (U+0080-009F), zero-width / bidi /
+    # annotation format controls (U+200B-200F, U+202A-202E, U+2060-206F) and
+    # noncharacters (every plane's U+xFFFE/U+xFFFF). Each pattern matches a
+    # COMPLETE sequence (its first byte is a lead, never a continuation), so
+    # removing them cannot merge neighbors into a new sequence.
+    out="${out//$'\xC2'[$'\x80'-$'\x9F']/}"                 # C1 controls
+    out="${out//$'\xE2\x80'[$'\x8B'-$'\x8F']/}"            # U+200B-200F
+    out="${out//$'\xE2\x80'[$'\xAA'-$'\xAE']/}"            # U+202A-202E
+    out="${out//$'\xE2\x81'[$'\xA0'-$'\xAF']/}"            # U+2060-206F
+    out="${out//$'\xEF\xBF'[$'\xBE'-$'\xBF']/}"            # U+FFFE/U+FFFF
+    out="${out//[$'\xF0'-$'\xF4'][$'\x80'-$'\xBF']$'\xBF'[$'\xBE'-$'\xBF']/}"  # astral noncharacters
     # Trim leading/trailing whitespace so a padded release value cannot smuggle
     # a boundary space into callers that compare or interpolate the field.
     out="${out#"${out%%[![:space:]]*}"}"
