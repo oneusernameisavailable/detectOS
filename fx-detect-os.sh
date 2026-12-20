@@ -1135,7 +1135,7 @@ _os_byte_table() {
 #       bidi-reordering payload, a shell metachar, a glob pattern, or an
 #       unquoted-for-loop word into a caller that interpolates the field.
 _os_sanitize_display() {
-    local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre run
+    local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre
     # The input is consumed in CHUNK-sized pieces (bash's ${var:off:len} is
     # O(length-of-var), so slicing the whole 256KB value once per unit would be
     # quadratic), and inside a chunk every step is a bulk op: the acceptable
@@ -1223,8 +1223,11 @@ _os_sanitize_display() {
                 piece=""
                 continue
             fi
+            # Matched through _ascii: a literal bracket containing ( ) is a
+            # syntax error in a case pattern, and the escaped form trips
+            # lint SC2102.
             case "$piece" in
-                *[A-Za-z0-9\ ._:/,+=\(\)@%^\ -]*) break ;;
+                *$_ascii*) break ;;
             esac
             if [[ $piece =~ ($_any) ]]; then
                 break
