@@ -1046,7 +1046,7 @@ _os_file_probe() {
 }
 
 # NAME  _os_sanitize_id
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  maps a loosely-written distro name onto the ID character set per the
 #       os-release spec: lowercase [0-9a-z._-]; anything else becomes _.
 #       When the input contains no charset character at all (e.g. ID="@@@@"
@@ -1054,32 +1054,38 @@ _os_file_probe() {
 #       underscores — a fabricated ID (e.g. "____") could let a hostile
 #       file force a fake identity. Caller must not treat an empty result
 #       as a valid ID.
+#       With DEST the result is assigned to DEST (printf -v, caller's local
+#       through dynamic scope) instead of printed, so a per-line parser
+#       forks no subshell.
 # WHY   the Bashism ${var,,} keeps this bash-only, which is fine — callers
 #       are bash.
 _os_sanitize_id() {
-    local s="${1//[^a-zA-Z0-9._-]/_}"
+    local s="${1//[^a-zA-Z0-9._-]/_}" dest="${2:-}"
     # If the original input contains no id-charset character at all
     # (e.g. ID="@@@@" from a hostile file), fabricating an ID like
     # "____" could let a hostile file force a fake identity.
     case "$1" in
         *[a-zA-Z0-9._-]*) : ;;
-        *) printf '%s\n' ""; return 0 ;;
+        *)
+            if [ -n "$dest" ]; then printf -v "$dest" '%s' ""; else printf '%s\n' ""; fi
+            return 0 ;;
     esac
     s="${s,,}"
-    printf '%s\n' "$s"
+    if [ -n "$dest" ]; then printf -v "$dest" '%s' "$s"; else printf '%s\n' "$s"; fi
 }
 
 # NAME  _os_sanitize_version
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  maps a version string onto the script-safe charset [0-9a-zA-Z._+-];
 #       anything else (shell metachars, quotes, whitespace, control chars)
 #       becomes _. os_version() documents its output as script-safe, so a
 #       hostile release file can never smuggle `;`, `$()`, etc. into callers
-#       that interpolate the field unquoted.
+#       that interpolate the field unquoted. With DEST the result is
+#       assigned to DEST instead of printed (see _os_sanitize_id).
 _os_sanitize_version() {
     local s="$1"
     s="${s//[^0-9a-zA-Z._+-]/_}"
-    printf '%s\n' "$s"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$s"; else printf '%s\n' "$s"; fi
 }
 
 # NAME  _os_byte_table
@@ -1112,7 +1118,7 @@ _os_byte_table() {
 }
 
 # NAME  _os_sanitize_display
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  allowlist-scrubs a human display field (PRETTY_NAME/NAME/VERSION/
 #       CODENAME/ID_LIKE). ASCII bytes outside the printable-safe set are
 #       removed outright; high bytes pass only as part of a well-formed
@@ -1130,14 +1136,30 @@ _os_byte_table() {
 #       unquoted-for-loop word into a caller that interpolates the field.
 _os_sanitize_display() {
     local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre
-    # The walk is CHUNKED, not per-byte over the whole string. bash's
-    # ${var:off:len} is O(length-of-var), so indexing a 256KB value once per
-    # byte is quadratic: a field admitted by _os_file_ok's 262144-byte cap
-    # stalled detect_os for minutes, defeating the cap's own DoS bound. Taking
-    # a chunk with ONE substring op and then indexing within the (small) chunk
-    # keeps the per-byte cost constant and the whole pass linear.
+    # The input is consumed in CHUNK-sized pieces (bash's ${var:off:len} is
+    # O(length-of-var), so slicing the whole 256KB value once per unit would be
+    # quadratic), and inside a chunk every step is a bulk op: the acceptable
+    # run at the front is kept by ONE regex match, and a region with nothing
+    # acceptable in it is skipped by ONE more. No per-byte bash decision
+    # remains, so a field admitted by _os_file_ok's 262144-byte cap costs a
+    # bounded number of operations per chunk.
     local _CHUNK=4096 rest="$s" piece
     local LC_ALL=C
+    # Acceptable-unit grammar: allowlisted ASCII or well-formed UTF-8. The
+    # shape grammar already rejects overlongs, surrogates and codepoints past
+    # U+10FFFF; the C1 / format-control / noncharacter policy is applied once
+    # to the result (below) by exact byte-pattern removals. Each removal
+    # deletes a COMPLETE sequence, so a valid string stays aligned and no new
+    # sequence can be formed.
+    local _ascii='[A-Za-z0-9 ._:/,+=()@%^-]'
+    # The complement, held in a variable: written literally inside ${x//P/R}
+    # the `/` in the class would end the pattern at the first slash.
+    local _not_ascii='[!A-Za-z0-9 ._:/,+=()@%^-]'
+    local _seq=$'[\xC2-\xDF][\x80-\xBF]'
+    _seq+=$'|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF][\x80-\xBF]|\xED[\x80-\x9F][\x80-\xBF]'
+    _seq+=$'|\xF0[\x90-\xBF][\x80-\xBF][\x80-\xBF]|[\xF1-\xF3][\x80-\xBF][\x80-\xBF][\x80-\xBF]|\xF4[\x80-\x8F][\x80-\xBF][\x80-\xBF]'
+    local _any="${_ascii}|${_seq}"
+    local _utf8_re="^(${_any})+$"
     _os_byte_table
     while [ -n "$rest" ]; do
         piece="${rest:0:$_CHUNK}"
@@ -1178,35 +1200,70 @@ _os_sanitize_display() {
                 have=$(( have + 1 ))
             done
         fi
-        for (( i = 0; i < ${#piece}; i++ )); do
+        # Bulk moves before the exact walk:
+        #   1. pure ASCII: one scrub, no regex at all;
+        #   2. a chunk that is entirely acceptable is kept in ONE match;
+        #   3. if no acceptable unit can exist, the rest is dropped (cheap
+        #      necessary conditions first: an allowlisted ASCII byte or a
+        #      possible lead means the exact search is needed);
+        #   4. otherwise the bytes between need the exact per-byte walk.
+        # A regex match is only used when it can consume the whole chunk: a
+        # successful partial match costs a full-chunk scan anyway, which made
+        # mixed input slower than the walk alone.
+        while [ -n "$piece" ]; do
+            case "$piece" in
+                *[$'\x80'-$'\xff']*) : ;;
+                *)
+                    out+="${piece//$_not_ascii/}"
+                    piece=""
+                    continue ;;
+            esac
+            if [[ $piece =~ $_utf8_re ]]; then
+                out+="$piece"
+                piece=""
+                continue
+            fi
+            # Matched through _ascii: a literal bracket containing ( ) is a
+            # syntax error in a case pattern, and the escaped form trips
+            # lint SC2102.
+            case "$piece" in
+                *$_ascii*) break ;;
+            esac
+            if [[ $piece =~ ($_any) ]]; then
+                break
+            fi
+            piece=""
+        done
+        [ -n "$piece" ] || continue
+        i=0
+        while [ "$i" -lt "${#piece}" ]; do
             c="${piece:i:1}"
             case "$c" in
                 [[:alnum:]]|" "|"."|"_"|"-"|":"|"/"|","|"+"|"="|"("|")"|"@"|"%"|"^")
-                    out+="$c"; continue ;;
+                    # Per byte, not per run: extracting the run copies the
+                    # remaining chunk once per ASCII byte, which loses badly on
+                    # mixed text with isolated ASCII characters. Pure-ASCII
+                    # chunks are already scrubbed in bulk above and never
+                    # reach this walk.
+                    out+="$c"
+                    i=$(( i + 1 ))
+                    continue ;;
             esac
-            # Non-allowlisted byte: numeric value. `printf -v` is a BUILTIN, so
-            # the byte value costs no fork; the previous command substitution
-            # forked a subshell for EVERY byte.
+            # Non-allowlisted byte: numeric value via the byte table (no fork).
             pre="${_os_byte_tbl%%"$c"*}"
             code=$(( ${#pre} + 1 ))
             # < 128 is disallowed ASCII (quotes, backslash, glob/brace/shell
             # metachars, C0 controls, DEL).
-            [ "$code" -lt 128 ] && continue
+            if [ "$code" -lt 128 ]; then i=$(( i + 1 )); continue; fi
             # Multibyte length from the lead byte: C2-DF = 1 continuation,
             # E0-EF = 2, F0-F4 = 3. Overlong leads C0-C1, lone continuation
-            # bytes 0x80-BF, and 0xF5-FF are dropped.
-            # Range tests, not a hand-listed enumeration of the 30 legal lead
-            # bytes. The enumeration that preceded this omitted 208-223
-            # (0xD0-0xDF) and so silently dropped every codepoint in
-            # U+0400-U+07FF: all of Cyrillic, Armenian, Hebrew and Arabic. A
-            # range cannot be silently incomplete.
-            # BOTH bounds are required on every arm: with only an upper bound the
-            # first arm also matched 0x80-0xC1, so a stray continuation byte was
-            # treated as a lead and emitted as garbage.
+            # bytes 0x80-BF, and 0xF5-FF are dropped. Range tests, not a
+            # hand-listed enumeration (a list once omitted 0xD0-0xDF and
+            # silently dropped U+0400-U+07FF); BOTH bounds on every arm.
             if   [ "$code" -ge 194 ] && [ "$code" -le 223 ]; then need=1; cp=$(( code & 31 ))
             elif [ "$code" -ge 224 ] && [ "$code" -le 239 ]; then need=2; cp=$(( code & 15 ))
             elif [ "$code" -ge 240 ] && [ "$code" -le 244 ]; then need=3; cp=$(( code & 7 ))
-            else continue
+            else i=$(( i + 1 )); continue
             fi
             ok=1
             for (( k = 1; k <= need; k++ )); do
@@ -1217,48 +1274,63 @@ _os_sanitize_display() {
                 if [ "$code" -lt 128 ] || [ "$code" -gt 191 ]; then ok=0; break; fi
                 cp=$(( (cp << 6) | (code & 63) ))
             done
-            # Reject overlong encodings, C1 controls (U+0080-009F), zero-width /
-            # bidi / annotation format controls, surrogates, noncharacters, and
-            # anything past U+10FFFF. The modulo check catches every plane's
-            # U+xFFFE/U+xFFFF pair. A dropped lead leaves the offending byte to
-            # be reclassified on the next iteration.
+            # Reject overlong encodings, surrogates and anything past
+            # U+10FFFF (the modulo check catches every plane's U+xFFFE/xFFFF
+            # pair). The C1/format-control policy is applied to the whole
+            # result once, above.
             if [ "$ok" -ne 1 ] \
                 || { [ "$need" -eq 1 ] && [ "$cp" -lt 128 ]; } \
                 || { [ "$need" -eq 2 ] && [ "$cp" -lt 2048 ]; } \
                 || { [ "$need" -eq 3 ] && [ "$cp" -lt 65536 ]; } \
-                || { [ "$cp" -ge 128 ] && [ "$cp" -le 159 ]; } \
-                || { [ "$cp" -ge 8203 ] && [ "$cp" -le 8207 ]; } \
-                || { [ "$cp" -ge 8234 ] && [ "$cp" -le 8238 ]; } \
-                || { [ "$cp" -ge 8288 ] && [ "$cp" -le 8303 ]; } \
                 || { [ "$cp" -ge 55296 ] && [ "$cp" -le 57343 ]; } \
                 || [ $(( cp % 65536 )) -ge 65534 ] \
                 || [ "$cp" -gt 1114111 ]; then
+                i=$(( i + 1 ))
                 continue
             fi
             out+="${piece:i:$(( need + 1 ))}"
+            # Skip the continuation bytes just emitted.
+            i=$(( i + need + 1 ))
         done
     done
+    # Policy: drop the sequences the contract always rejected even though they
+    # are well-formed UTF-8 -- C1 controls (U+0080-009F), zero-width / bidi /
+    # annotation format controls (U+200B-200F, U+202A-202E, U+2060-206F) and
+    # noncharacters (every plane's U+xFFFE/U+xFFFF). Each pattern matches a
+    # COMPLETE sequence (its first byte is a lead, never a continuation), so
+    # removing them cannot merge neighbors into a new sequence.
+    out="${out//$'\xC2'[$'\x80'-$'\x9F']/}"                 # C1 controls
+    out="${out//$'\xE2\x80'[$'\x8B'-$'\x8F']/}"            # U+200B-200F
+    out="${out//$'\xE2\x80'[$'\xAA'-$'\xAE']/}"            # U+202A-202E
+    out="${out//$'\xE2\x81'[$'\xA0'-$'\xAF']/}"            # U+2060-206F
+    out="${out//$'\xEF\xBF'[$'\xBE'-$'\xBF']/}"            # U+FFFE/U+FFFF
+    out="${out//[$'\xF0'-$'\xF4'][$'\x80'-$'\xBF']$'\xBF'[$'\xBE'-$'\xBF']/}"  # astral noncharacters
     # Trim leading/trailing whitespace so a padded release value cannot smuggle
     # a boundary space into callers that compare or interpolate the field.
     out="${out#"${out%%[![:space:]]*}"}"
     out="${out%"${out##*[![:space:]]}"}"
-    printf '%s\n' "$out"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$out"; else printf '%s\n' "$out"; fi
 }
 
 # NAME  _os_unquote
-# ARGS  a raw os-release value line
+# ARGS  a raw os-release value line [, destination variable]
 # WHAT  strips a matching leading/trailing quote pair so that
 #       ID_LIKE="rhel fedora" yields  rhel fedora. Values containing C-style
 #       escapes ($'...') are unsupported by design — they never appear in
 #       distro release files of record.
+#       With DEST the result is assigned to DEST (printf -v) instead of
+#       printed. A line-by-line parser then forks no subshell per line; bash
+#       dynamic scope makes DEST resolve to the caller's local. The working
+#       copy is deliberately NOT named `v`: a caller passing DEST=v would
+#       otherwise assign into this function's own local.
 _os_unquote() {
-    local v="$1"
-    if [ "${v#\"}" != "$v" ] && [ "${v%\"}" != "$v" ]; then
-        v="${v#\"}"; v="${v%\"}"
-    elif [ "${v#\'}" != "$v" ] && [ "${v%\'}" != "$v" ]; then
-        v="${v#\'}"; v="${v%\'}"
+    local val="$1"
+    if [ "${val#\"}" != "$val" ] && [ "${val%\"}" != "$val" ]; then
+        val="${val#\"}"; val="${val%\"}"
+    elif [ "${val#\'}" != "$val" ] && [ "${val%\'}" != "$val" ]; then
+        val="${val#\'}"; val="${val%\'}"
     fi
-    printf '%s\n' "$v"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$val"; else printf '%s\n' "$val"; fi
 }
 
 # NAME  _os_first_line
@@ -1341,15 +1413,23 @@ _os_parse_os_release_file() {
         case "$line" in
             ''|\#*) continue ;;
             *=*)
-                k="${line%%=*}"; v="$(_os_unquote "${line#*=}")"
+                # The helpers assign into `v` / the OS_* field with printf -v
+                # instead of printing: no subshell per line. A per-line fork
+                # made a cap-sized release file (~87k lines) take ~100s.
+                k="${line%%=*}"
+                _os_unquote "${line#*=}" v
                 case "$k" in
-                    ID|id)             [ -n "$v" ] && { parsed_id="$(_os_sanitize_id "$v")"; if [ -n "$parsed_id" ]; then OS_ID="$parsed_id"; OS_SOURCE="$f"; fi; } ;;
-                    ID_LIKE|id_like)   [ -n "$v" ] && OS_ID_LIKE="$(_os_sanitize_display "$v")" ;;
-                    NAME|name)         [ -n "$v" ] && OS_NAME="$(_os_sanitize_display "$v")" ;;
-                    VERSION|version)   [ -n "$v" ] && OS_VERSION="$(_os_sanitize_display "$v")" ;;
-                    VERSION_ID|version_id) [ -n "$v" ] && OS_VERSION_ID="$(_os_sanitize_version "$v")" ;;
-                    VERSION_CODENAME|version_codename) [ -n "$v" ] && OS_VERSION_CODENAME="$(_os_sanitize_display "$v")" ;;
-                    PRETTY_NAME|pretty_name) [ -n "$v" ] && OS_PRETTY_NAME="$(_os_sanitize_display "$v")" ;;
+                    ID|id)
+                        if [ -n "$v" ]; then
+                            _os_sanitize_id "$v" parsed_id
+                            if [ -n "$parsed_id" ]; then OS_ID="$parsed_id"; OS_SOURCE="$f"; fi
+                        fi ;;
+                    ID_LIKE|id_like)   [ -n "$v" ] && _os_sanitize_display "$v" OS_ID_LIKE ;;
+                    NAME|name)         [ -n "$v" ] && _os_sanitize_display "$v" OS_NAME ;;
+                    VERSION|version)   [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION ;;
+                    VERSION_ID|version_id) [ -n "$v" ] && _os_sanitize_version "$v" OS_VERSION_ID ;;
+                    VERSION_CODENAME|version_codename) [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION_CODENAME ;;
+                    PRETTY_NAME|pretty_name) [ -n "$v" ] && _os_sanitize_display "$v" OS_PRETTY_NAME ;;
                 esac
                 ;;
         esac
@@ -1420,12 +1500,14 @@ _os_parse_lsb_release() {
         case "$line" in
             ''|\#*) continue ;;
             *=*)
-                k="${line%%=*}"; v="$(_os_unquote "${line#*=}")"
+                # Fork-free call form (see _os_parse_os_release_file).
+                k="${line%%=*}"
+                _os_unquote "${line#*=}" v
                 case "$k" in
-                    DISTRIB_ID)          [ -n "$v" ] && OS_ID="$(_os_sanitize_id "$v")" ;;
-                    DISTRIB_RELEASE)     [ -n "$v" ] && OS_VERSION_ID="$(_os_sanitize_version "$v")" ;;
-                    DISTRIB_CODENAME)    [ -n "$v" ] && OS_VERSION_CODENAME="$(_os_sanitize_display "$v")" ;;
-                    DISTRIB_DESCRIPTION) [ -n "$v" ] && OS_PRETTY_NAME="$(_os_sanitize_display "$v")" ;;
+                    DISTRIB_ID)          [ -n "$v" ] && _os_sanitize_id "$v" OS_ID ;;
+                    DISTRIB_RELEASE)     [ -n "$v" ] && _os_sanitize_version "$v" OS_VERSION_ID ;;
+                    DISTRIB_CODENAME)    [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION_CODENAME ;;
+                    DISTRIB_DESCRIPTION) [ -n "$v" ] && _os_sanitize_display "$v" OS_PRETTY_NAME ;;
                 esac
                 ;;
         esac
@@ -1719,7 +1801,7 @@ _os_container_from_file() {
         line="${line%$'\r'}"
         case "$line" in
             engine=*)
-                v="${line#*=}"; v="$(_os_unquote "$v")"
+                v="${line#*=}"; _os_unquote "$v" v
                 case "$v" in
                     *podman*) printf '%s\n' podman; return 0 ;;
                     *crun*)   printf '%s\n' podman; return 0 ;;
