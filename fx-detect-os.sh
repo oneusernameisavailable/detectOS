@@ -1046,7 +1046,7 @@ _os_file_probe() {
 }
 
 # NAME  _os_sanitize_id
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  maps a loosely-written distro name onto the ID character set per the
 #       os-release spec: lowercase [0-9a-z._-]; anything else becomes _.
 #       When the input contains no charset character at all (e.g. ID="@@@@"
@@ -1054,32 +1054,38 @@ _os_file_probe() {
 #       underscores — a fabricated ID (e.g. "____") could let a hostile
 #       file force a fake identity. Caller must not treat an empty result
 #       as a valid ID.
+#       With DEST the result is assigned to DEST (printf -v, caller's local
+#       through dynamic scope) instead of printed, so a per-line parser
+#       forks no subshell.
 # WHY   the Bashism ${var,,} keeps this bash-only, which is fine — callers
 #       are bash.
 _os_sanitize_id() {
-    local s="${1//[^a-zA-Z0-9._-]/_}"
+    local s="${1//[^a-zA-Z0-9._-]/_}" dest="${2:-}"
     # If the original input contains no id-charset character at all
     # (e.g. ID="@@@@" from a hostile file), fabricating an ID like
     # "____" could let a hostile file force a fake identity.
     case "$1" in
         *[a-zA-Z0-9._-]*) : ;;
-        *) printf '%s\n' ""; return 0 ;;
+        *)
+            if [ -n "$dest" ]; then printf -v "$dest" '%s' ""; else printf '%s\n' ""; fi
+            return 0 ;;
     esac
     s="${s,,}"
-    printf '%s\n' "$s"
+    if [ -n "$dest" ]; then printf -v "$dest" '%s' "$s"; else printf '%s\n' "$s"; fi
 }
 
 # NAME  _os_sanitize_version
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  maps a version string onto the script-safe charset [0-9a-zA-Z._+-];
 #       anything else (shell metachars, quotes, whitespace, control chars)
 #       becomes _. os_version() documents its output as script-safe, so a
 #       hostile release file can never smuggle `;`, `$()`, etc. into callers
-#       that interpolate the field unquoted.
+#       that interpolate the field unquoted. With DEST the result is
+#       assigned to DEST instead of printed (see _os_sanitize_id).
 _os_sanitize_version() {
     local s="$1"
     s="${s//[^0-9a-zA-Z._+-]/_}"
-    printf '%s\n' "$s"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$s"; else printf '%s\n' "$s"; fi
 }
 
 # NAME  _os_byte_table
@@ -1112,7 +1118,7 @@ _os_byte_table() {
 }
 
 # NAME  _os_sanitize_display
-# ARGS  raw string
+# ARGS  raw string [, destination variable]
 # WHAT  allowlist-scrubs a human display field (PRETTY_NAME/NAME/VERSION/
 #       CODENAME/ID_LIKE). ASCII bytes outside the printable-safe set are
 #       removed outright; high bytes pass only as part of a well-formed
@@ -1129,7 +1135,7 @@ _os_byte_table() {
 #       bidi-reordering payload, a shell metachar, a glob pattern, or an
 #       unquoted-for-loop word into a caller that interpolates the field.
 _os_sanitize_display() {
-    local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre
+    local s="$1" out="" c i code cp need k ok lidx lead b want have lastc pre run
     # The walk is CHUNKED, not per-byte over the whole string. bash's
     # ${var:off:len} is O(length-of-var), so indexing a 256KB value once per
     # byte is quadratic: a field admitted by _os_file_ok's 262144-byte cap
@@ -1178,11 +1184,25 @@ _os_sanitize_display() {
                 have=$(( have + 1 ))
             done
         fi
-        for (( i = 0; i < ${#piece}; i++ )); do
+        i=0
+        while [ "$i" -lt "${#piece}" ]; do
             c="${piece:i:1}"
             case "$c" in
                 [[:alnum:]]|" "|"."|"_"|"-"|":"|"/"|","|"+"|"="|"("|")"|"@"|"%"|"^")
-                    out+="$c"; continue ;;
+                    # Bulk-consume the whole run of allowlisted ASCII: one
+                    # slice plus one append per run instead of per byte. A
+                    # per-byte bash operation costs microseconds, which is
+                    # what made a cap-sized field a multi-second stall.
+                    run="${piece:i}"
+                    # The class must list EXACTLY the bytes the case above
+                    # admits (hyphen last so it is a literal, not a range);
+                    # one byte in the case but not here would yield an empty
+                    # run and never advance i.
+                    run="${run%%[![:alnum:] ._:/,+=()@%^-]*}"
+                    [ -n "$run" ] || run="$c"   # defensive: always advance
+                    out+="$run"
+                    i=$(( i + ${#run} ))
+                    continue ;;
             esac
             # Non-allowlisted byte: numeric value. `printf -v` is a BUILTIN, so
             # the byte value costs no fork; the previous command substitution
@@ -1191,7 +1211,7 @@ _os_sanitize_display() {
             code=$(( ${#pre} + 1 ))
             # < 128 is disallowed ASCII (quotes, backslash, glob/brace/shell
             # metachars, C0 controls, DEL).
-            [ "$code" -lt 128 ] && continue
+            if [ "$code" -lt 128 ]; then i=$(( i + 1 )); continue; fi
             # Multibyte length from the lead byte: C2-DF = 1 continuation,
             # E0-EF = 2, F0-F4 = 3. Overlong leads C0-C1, lone continuation
             # bytes 0x80-BF, and 0xF5-FF are dropped.
@@ -1206,7 +1226,7 @@ _os_sanitize_display() {
             if   [ "$code" -ge 194 ] && [ "$code" -le 223 ]; then need=1; cp=$(( code & 31 ))
             elif [ "$code" -ge 224 ] && [ "$code" -le 239 ]; then need=2; cp=$(( code & 15 ))
             elif [ "$code" -ge 240 ] && [ "$code" -le 244 ]; then need=3; cp=$(( code & 7 ))
-            else continue
+            else i=$(( i + 1 )); continue
             fi
             ok=1
             for (( k = 1; k <= need; k++ )); do
@@ -1233,32 +1253,41 @@ _os_sanitize_display() {
                 || { [ "$cp" -ge 55296 ] && [ "$cp" -le 57343 ]; } \
                 || [ $(( cp % 65536 )) -ge 65534 ] \
                 || [ "$cp" -gt 1114111 ]; then
+                i=$(( i + 1 ))
                 continue
             fi
             out+="${piece:i:$(( need + 1 ))}"
+            # Skip the continuation bytes just emitted: the per-byte walk
+            # re-examined and dropped each of them one at a time.
+            i=$(( i + need + 1 ))
         done
     done
     # Trim leading/trailing whitespace so a padded release value cannot smuggle
     # a boundary space into callers that compare or interpolate the field.
     out="${out#"${out%%[![:space:]]*}"}"
     out="${out%"${out##*[![:space:]]}"}"
-    printf '%s\n' "$out"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$out"; else printf '%s\n' "$out"; fi
 }
 
 # NAME  _os_unquote
-# ARGS  a raw os-release value line
+# ARGS  a raw os-release value line [, destination variable]
 # WHAT  strips a matching leading/trailing quote pair so that
 #       ID_LIKE="rhel fedora" yields  rhel fedora. Values containing C-style
 #       escapes ($'...') are unsupported by design — they never appear in
 #       distro release files of record.
+#       With DEST the result is assigned to DEST (printf -v) instead of
+#       printed. A line-by-line parser then forks no subshell per line; bash
+#       dynamic scope makes DEST resolve to the caller's local. The working
+#       copy is deliberately NOT named `v`: a caller passing DEST=v would
+#       otherwise assign into this function's own local.
 _os_unquote() {
-    local v="$1"
-    if [ "${v#\"}" != "$v" ] && [ "${v%\"}" != "$v" ]; then
-        v="${v#\"}"; v="${v%\"}"
-    elif [ "${v#\'}" != "$v" ] && [ "${v%\'}" != "$v" ]; then
-        v="${v#\'}"; v="${v%\'}"
+    local val="$1"
+    if [ "${val#\"}" != "$val" ] && [ "${val%\"}" != "$val" ]; then
+        val="${val#\"}"; val="${val%\"}"
+    elif [ "${val#\'}" != "$val" ] && [ "${val%\'}" != "$val" ]; then
+        val="${val#\'}"; val="${val%\'}"
     fi
-    printf '%s\n' "$v"
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$val"; else printf '%s\n' "$val"; fi
 }
 
 # NAME  _os_first_line
@@ -1341,15 +1370,23 @@ _os_parse_os_release_file() {
         case "$line" in
             ''|\#*) continue ;;
             *=*)
-                k="${line%%=*}"; v="$(_os_unquote "${line#*=}")"
+                # The helpers assign into `v` / the OS_* field with printf -v
+                # instead of printing: no subshell per line. A per-line fork
+                # made a cap-sized release file (~87k lines) take ~100s.
+                k="${line%%=*}"
+                _os_unquote "${line#*=}" v
                 case "$k" in
-                    ID|id)             [ -n "$v" ] && { parsed_id="$(_os_sanitize_id "$v")"; if [ -n "$parsed_id" ]; then OS_ID="$parsed_id"; OS_SOURCE="$f"; fi; } ;;
-                    ID_LIKE|id_like)   [ -n "$v" ] && OS_ID_LIKE="$(_os_sanitize_display "$v")" ;;
-                    NAME|name)         [ -n "$v" ] && OS_NAME="$(_os_sanitize_display "$v")" ;;
-                    VERSION|version)   [ -n "$v" ] && OS_VERSION="$(_os_sanitize_display "$v")" ;;
-                    VERSION_ID|version_id) [ -n "$v" ] && OS_VERSION_ID="$(_os_sanitize_version "$v")" ;;
-                    VERSION_CODENAME|version_codename) [ -n "$v" ] && OS_VERSION_CODENAME="$(_os_sanitize_display "$v")" ;;
-                    PRETTY_NAME|pretty_name) [ -n "$v" ] && OS_PRETTY_NAME="$(_os_sanitize_display "$v")" ;;
+                    ID|id)
+                        if [ -n "$v" ]; then
+                            _os_sanitize_id "$v" parsed_id
+                            if [ -n "$parsed_id" ]; then OS_ID="$parsed_id"; OS_SOURCE="$f"; fi
+                        fi ;;
+                    ID_LIKE|id_like)   [ -n "$v" ] && _os_sanitize_display "$v" OS_ID_LIKE ;;
+                    NAME|name)         [ -n "$v" ] && _os_sanitize_display "$v" OS_NAME ;;
+                    VERSION|version)   [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION ;;
+                    VERSION_ID|version_id) [ -n "$v" ] && _os_sanitize_version "$v" OS_VERSION_ID ;;
+                    VERSION_CODENAME|version_codename) [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION_CODENAME ;;
+                    PRETTY_NAME|pretty_name) [ -n "$v" ] && _os_sanitize_display "$v" OS_PRETTY_NAME ;;
                 esac
                 ;;
         esac
@@ -1420,12 +1457,14 @@ _os_parse_lsb_release() {
         case "$line" in
             ''|\#*) continue ;;
             *=*)
-                k="${line%%=*}"; v="$(_os_unquote "${line#*=}")"
+                # Fork-free call form (see _os_parse_os_release_file).
+                k="${line%%=*}"
+                _os_unquote "${line#*=}" v
                 case "$k" in
-                    DISTRIB_ID)          [ -n "$v" ] && OS_ID="$(_os_sanitize_id "$v")" ;;
-                    DISTRIB_RELEASE)     [ -n "$v" ] && OS_VERSION_ID="$(_os_sanitize_version "$v")" ;;
-                    DISTRIB_CODENAME)    [ -n "$v" ] && OS_VERSION_CODENAME="$(_os_sanitize_display "$v")" ;;
-                    DISTRIB_DESCRIPTION) [ -n "$v" ] && OS_PRETTY_NAME="$(_os_sanitize_display "$v")" ;;
+                    DISTRIB_ID)          [ -n "$v" ] && _os_sanitize_id "$v" OS_ID ;;
+                    DISTRIB_RELEASE)     [ -n "$v" ] && _os_sanitize_version "$v" OS_VERSION_ID ;;
+                    DISTRIB_CODENAME)    [ -n "$v" ] && _os_sanitize_display "$v" OS_VERSION_CODENAME ;;
+                    DISTRIB_DESCRIPTION) [ -n "$v" ] && _os_sanitize_display "$v" OS_PRETTY_NAME ;;
                 esac
                 ;;
         esac
@@ -1719,7 +1758,7 @@ _os_container_from_file() {
         line="${line%$'\r'}"
         case "$line" in
             engine=*)
-                v="${line#*=}"; v="$(_os_unquote "$v")"
+                v="${line#*=}"; _os_unquote "$v" v
                 case "$v" in
                     *podman*) printf '%s\n' podman; return 0 ;;
                     *crun*)   printf '%s\n' podman; return 0 ;;

@@ -883,6 +883,34 @@ run _os_json_escape $'tab-->\t here'
     [ "$OS_VERSION_ID" = "1" ]
 }
 
+@test "parse: release-file lines are parsed without a subshell per line (no per-line fork)" {
+    lib
+    printf 'ID=x\nID_LIKE="a b"\nNAME=n\nVERSION=1\nVERSION_ID=2\nVERSION_CODENAME=c\nPRETTY_NAME=p\nUNKNOWN=u\n' > "$_OS_ROOT/etc/os-release"
+    local marker="$BATS_TEST_TMPDIR/forked"
+    # A helper invoked through a command substitution sees BASH_SUBSHELL>=1.
+    # Overriding the parse-time helpers turns any per-line fork into a marker
+    # file, so this fails if the parser goes back to $(_os_...) call forms.
+    _os_unquote() {
+        [ "$BASH_SUBSHELL" -eq 0 ] || : > "$marker"
+        if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$1"; else printf '%s\n' "$1"; fi
+    }
+    _os_sanitize_id() {
+        [ "$BASH_SUBSHELL" -eq 0 ] || : > "$marker"
+        if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$1"; else printf '%s\n' "$1"; fi
+    }
+    _os_sanitize_display() {
+        [ "$BASH_SUBSHELL" -eq 0 ] || : > "$marker"
+        if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$1"; else printf '%s\n' "$1"; fi
+    }
+    _os_sanitize_version() {
+        [ "$BASH_SUBSHELL" -eq 0 ] || : > "$marker"
+        if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$1"; else printf '%s\n' "$1"; fi
+    }
+    _os_parse_os_release_file "$_OS_ROOT/etc/os-release"
+    [ "$OS_ID" = x ]
+    [ ! -e "$marker" ]
+}
+
 @test "0-byte os-release defers, ID=linux only via uname (C1)" {
     : > "$_OS_ROOT/etc/os-release"
     lib
