@@ -85,8 +85,19 @@ fi
 ids=(); targets=(); descs=(); filters=(); olds=(); news=()
 while IFS= read -r line; do
     case "$line" in ''|\#*) continue ;; esac
+    # One trailing `~` is tolerated as a record separator, but `~` is the field
+    # separator and must not survive INSIDE a field: `read` folds the remainder
+    # into the last variable, so a stray `~` silently turns NEW_LITERAL into
+    # something the rule never described -- often a syntax error that the
+    # harness then counts as a kill.
+    line="${line%"~"}"
     IFS='~' read -r id tgt desc filt old new <<<"$line"
     [ -n "${id:-}" ] || continue
+    for _f in "$id" "$tgt" "$desc" "$filt" "$old" "$new"; do
+        case "$_f" in
+            *'~'*) die "catalogue entry $id has a literal ~ inside a field (forbidden by the format): $line" ;;
+        esac
+    done
     if [ -n "$ONLY" ]; then
         case ",$ONLY," in *",$id,"*) ;; *) continue ;; esac
     fi

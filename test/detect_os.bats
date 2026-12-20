@@ -995,6 +995,53 @@ run _os_json_escape $'tab-->\t here'
     [ "$OS_SOURCE" = "uname" ]
 }
 
+@test "systemd-style: /etc/os-release symlink to ../usr/lib/os-release is detected" {
+    mkdir -p "$_OS_ROOT/usr/lib"
+    printf '%s\n' 'ID=arch' 'NAME="Arch Linux"' 'PRETTY_NAME="Arch Linux"' > "$_OS_ROOT/usr/lib/os-release"
+    ln -s ../usr/lib/os-release "$_OS_ROOT/etc/os-release"
+    lib
+    detect_os
+    [ "$OS_ID" = "arch" ]
+    [ "$OS_PRETTY_NAME" = "Arch Linux" ]
+    [ "$OS_SOURCE" = "$_OS_ROOT/etc/os-release" ]
+    [ "$OS_TRUST_LEVEL" = "high" ]
+    [ "$OS_FALLBACK_USED" = "0" ]
+}
+
+@test "systemd-style: both os-release paths may be symlinks to regular files" {
+    mkdir -p "$_OS_ROOT/usr/lib"
+    printf '%s\n' 'ID=fedora' 'VERSION_ID="40"' 'NAME="Fedora Linux"' > "$_OS_ROOT/usr/lib/os-release.real"
+    ln -s ../usr/lib/os-release.real "$_OS_ROOT/etc/os-release"
+    ln -s os-release.real "$_OS_ROOT/usr/lib/os-release"
+    lib
+    detect_os
+    [ "$OS_ID" = "fedora" ]
+    [ "$OS_VERSION_ID" = "40" ]
+    [ "$OS_SOURCE" = "$_OS_ROOT/etc/os-release" ]
+    [ "$OS_TRUST_LEVEL" = "high" ]
+}
+
+@test "systemd-style: /etc/os-release symlink is detected when /usr/lib/os-release is absent" {
+    printf '%s\n' 'ID=nixos' 'NAME="NixOS"' 'PRETTY_NAME="NixOS 24.05"' > "$_OS_ROOT/etc/os-release-real"
+    ln -s os-release-real "$_OS_ROOT/etc/os-release"
+    lib
+    detect_os
+    [ "$OS_ID" = "nixos" ]
+    [ "$OS_PRETTY_NAME" = "NixOS 24.05" ]
+    [ "$OS_SOURCE" = "$_OS_ROOT/etc/os-release" ]
+    [ "$OS_TRUST_LEVEL" = "high" ]
+}
+
+@test "legacy marker symlink to a regular file is detected" {
+    printf '%s\n' '12.5' > "$_OS_ROOT/etc/debian_version.real"
+    ln -s debian_version.real "$_OS_ROOT/etc/debian_version"
+    lib
+    detect_os
+    [ "$OS_ID" = "debian" ]
+    [ "$OS_VERSION_ID" = "12.5" ]
+    [ "$OS_SOURCE" = "$_OS_ROOT/etc/debian_version" ]
+}
+
 @test "display fields strip ESC/control bytes (C4)" {
     printf 'ID=esctest\nPRETTY_NAME="Red \033[1;31mX\033[0m"\nNAME="N\033[1m"\nVERSION="v\a"\nVERSION_CODENAME="\033[codename"\nID_LIKE="\033[like"\n' > "$_OS_ROOT/etc/os-release"
     lib
