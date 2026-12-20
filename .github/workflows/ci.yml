@@ -167,6 +167,10 @@ jobs:
       # schedule. That way every leg validates the PR under review.
       - name: Checkout the triggering ref
         run: |
+          # The workspace is mounted from the runner (a different uid) while
+          # the container runs as root, so git refuses it as "dubious
+          # ownership" -- the check actions/checkout handled for us.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git clone --depth 1 https://github.com/oneusernameisavailable/detectOS.git .
           git fetch --depth 1 origin "$GITHUB_REF"
           git checkout --detach FETCH_HEAD
