@@ -159,10 +159,11 @@ jobs:
           # no branch is legitimate, not a failure.
           bash --version | head -1
           git --version
-      - name: Checkout repo
-        run: |
-          git clone --depth 1 https://github.com/oneusernameisavailable/detectOS.git .
-          pwd
+      # actions/checkout, NOT a plain `git clone`: on a pull_request event the
+      # clone would check out the default branch and every leg would validate
+      # master while the PR sat untested. Git is already installed above, which
+      # is the only prerequisite checkout needs inside these containers.
+      - uses: actions/checkout@v4
       - name: Install bats from source
         run: |
           git clone --depth 1 --branch "$BATS_VERSION" https://github.com/bats-core/bats-core.git /tmp/bats-core
@@ -217,8 +218,8 @@ jobs:
       - name: Install prerequisites
         run: |
           apt-get update -qq && apt-get install -y -qq git bash coreutils
-      - name: Checkout repo
-        run: git clone --depth 1 https://github.com/oneusernameisavailable/detectOS.git .
+      # Same reason as the matrix job: a plain clone tests master, never the PR.
+      - uses: actions/checkout@v4
       - name: Install bats from source
         run: |
           git clone --depth 1 --branch "$BATS_VERSION" https://github.com/bats-core/bats-core.git /tmp/bats-core
