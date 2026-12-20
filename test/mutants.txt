@@ -29,7 +29,7 @@
 A01~_os_sanitize_display~allowlist also accepts a double quote~sanitize|C1|hostile|display|metachar~|"@"|"%"|"^")~|'"'|"@"|"%"|"^")~
 A02~_os_sanitize_display~allowlist also accepts a semicolon~sanitize|C1|hostile|display|metachar~|"@"|"%"|"^")~|";"|"@"|"%"|"^")~
 A03~_os_sanitize_display~allowlist also accepts a dollar sign~sanitize|C1|hostile|display|metachar~|"@"|"%"|"^")~|"$"|"@"|"%"|"^")~
-A04~_os_sanitize_display~drop the C1 control (U+0080-U+009F) rejection~C1|RT-C1~|| { [ "$cp" -ge 128 ] && [ "$cp" -le 159 ]; } \~|| false \
+A04~_os_sanitize_display~drop the C1 control (U+0080-U+009F) rejection~C1|RT-C1~out="${out//$'\xC2'[$'\x80'-$'\x9F']/}"~:
 A05~_os_sanitize_display~drop the 2-byte overlong rejection~sanitize|C1|overlong~|| { [ "$need" -eq 2 ] && [ "$cp" -lt 2048 ]; } \~|| false \
 A06~_os_sanitize_display~drop the UTF-16 surrogate rejection~sanitize|C1|surrogate~|| { [ "$cp" -ge 55296 ] && [ "$cp" -le 57343 ]; } \~|| false \
 A07~_os_sanitize_display~drop the noncharacter (U+xFFFE/U+xFFFF) rejection~C1|noncharacter~|| [ $(( cp % 65536 )) -ge 65534 ] \~|| false \
@@ -54,5 +54,5 @@ D02~_os_parse_legacy~raise the catch-all glob from low to medium trust~catch-all
 D03~_os_read_os_release~lower the os-release spec step from high to medium trust~os-release|trust|high~        OS_TRUST_LEVEL=high~        OS_TRUST_LEVEL=medium~
 
 # --- E: quoting ----------------------------------------------------------------
-E01~_os_unquote~stop stripping single-quoted values~unquote|single|quote~elif [ "${v#\'}" != "$v" ] && [ "${v%\'}" != "$v" ]; then~elif false; then~
+E01~_os_unquote~stop stripping single-quoted values~unquote|single|quote~elif [ "${val#\'}" != "$val" ] && [ "${val%\'}" != "$val" ]; then~elif false; then~
 A09~_os_sanitize_display~re-narrow the 2-byte lead range back to 0xC2-0xCF (the original U+0400-U+07FF bug)~sanitize|C1|R19-13|UTF-8|lead~[ "$code" -ge 194 ] && [ "$code" -le 223 ]~[ "$code" -ge 194 ] && [ "$code" -le 207 ]~
