@@ -995,6 +995,22 @@ run _os_json_escape $'tab-->\t here'
     [ "$OS_SOURCE" = "uname" ]
 }
 
+@test "os-release as a symlink to a regular file is rejected by _os_file_ok, never read" {
+    # A symlink-to-DIRECTORY is already rejected by `-f`, so the test above
+    # never exercises the explicit `[ -L ]` guard. This one does: the target is
+    # a readable regular file, which only the symlink check can refuse.
+    printf '%s\n' 'ID=evil' > "$_OS_ROOT/etc/hidden-target"
+    ln -s hidden-target "$_OS_ROOT/etc/os-release"
+    lib
+    run _os_file_ok "$_OS_ROOT/etc/os-release"
+    [ "$status" -eq 1 ]
+    run _os_file_ok "$_OS_ROOT/etc/hidden-target"
+    [ "$status" -eq 0 ]
+    detect_os
+    [ "$OS_ID" = "linux" ]
+    [ "$OS_SOURCE" = "uname" ]
+}
+
 @test "display fields strip ESC/control bytes (C4)" {
     printf 'ID=esctest\nPRETTY_NAME="Red \033[1;31mX\033[0m"\nNAME="N\033[1m"\nVERSION="v\a"\nVERSION_CODENAME="\033[codename"\nID_LIKE="\033[like"\n' > "$_OS_ROOT/etc/os-release"
     lib
