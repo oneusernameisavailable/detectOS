@@ -1505,6 +1505,33 @@ STUB
     rm -f "$small" "$big"
 }
 
+@test "size guard: a symlink is capped by its TARGET size, not the link's own size" {
+    lib
+    local link="$BATS_TEST_TMPDIR/link-ok" biglink="$BATS_TEST_TMPDIR/link-big"
+    local target="$BATS_TEST_TMPDIR/target" bigtarget="$BATS_TEST_TMPDIR/big-target"
+    printf 'ID=small\n' > "$target"
+    { printf 'x\n'; head -c 300000 /dev/zero | tr '\0' 'A'; } > "$bigtarget"
+    ln -s "$target" "$link"
+    ln -s "$bigtarget" "$biglink"
+    # GNU stat without -L reports the LINK's size (~a few dozen bytes), which
+    # would let the oversized target through the cap.
+    run _os_file_ok "$link"
+    [ "$status" -eq 0 ]
+    run _os_file_ok "$biglink"
+    [ "$status" -ne 0 ]
+}
+
+@test "size guard: an unusable stat falls back to wc instead of rejecting every file" {
+    run bash -c '
+        stat() { return 1; }        # pinned by NAME at source time
+        . "$1"
+        printf "ID=x\n" > "$2"
+        _os_file_ok "$2" && echo ok || echo rejected
+    ' dummy "$BATS_TEST_DIRNAME/../fx-detect-os.sh" "$BATS_TEST_TMPDIR/f"
+    [ "$status" -eq 0 ]
+    [ "$output" = ok ]
+}
+
 @test "env absence at source time warns once (redaction value-pass disabled)" {
     run bash -c '
         readonly _OS_ENV=

@@ -992,7 +992,8 @@ _os_dump_state() {
 #       caller's memory by `read -r`. The byte count is read from stat (metadata
 #       only — the file content is NEVER read before the cap is applied, so a
 #       hostile multi-GB file is rejected without wc having to consume it),
-#       falling back to wc when stat is unavailable. Empty files deliberately
+#       falling back to wc when stat is unavailable or unusable (e.g. a stat
+#       that does not support -c/-L). Empty files deliberately
 #       PASS (legacy markers like arch-release are legitimately empty —
 #       presence is the signal; empty content files simply yield no ID and
 #       defer). Symlinks to a regular readable file are accepted (systemd-style
@@ -1004,11 +1005,21 @@ _os_dump_state() {
 _os_file_ok() {
     local f="$1" max="${2:-262144}" bytes _os_cap_probe
     [ -f "$f" ] && [ -r "$f" ] || return 1
+    # -L: $f may be a symlink (systemd-style /etc/os-release). Without it GNU
+    # stat sizes the LINK itself (a few dozen bytes), so a symlink to a
+    # multi-GB file would sail through the cap and the parser would read it.
     if [ -n "$_OS_STAT" ]; then
-        bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1
+        bytes="$("$_OS_STAT" -L -c %s "$f" 2>/dev/null)" || bytes=""
         bytes="${bytes//[!0-9]/}"
-        [ -n "$bytes" ] && [ "$bytes" -le "$max" ] || return 1
-    elif [ -n "$_OS_WC" ]; then
+        if [ -n "$bytes" ]; then
+            [ "$bytes" -le "$max" ] || return 1
+            return 0
+        fi
+        # stat exists but is unusable (a non-GNU stat without -c/-L, or the
+        # file vanished): fall through to wc / the bounded read instead of
+        # rejecting every release file.
+    fi
+    if [ -n "$_OS_WC" ]; then
         bytes="$("$_OS_WC" -c < "$f" 2>/dev/null)" || return 1
         bytes="${bytes//[!0-9]/}"
         [ -n "$bytes" ] && [ "$bytes" -le "$max" ] || return 1
