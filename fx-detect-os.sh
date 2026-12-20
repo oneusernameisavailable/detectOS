@@ -986,26 +986,24 @@ _os_dump_state() {
 # NAME  _os_file_ok
 # ARGS  absolute path [, max_bytes]
 # WHAT  rc 0 iff the path is a regular readable file whose byte count is <=
-#       max_bytes (default 262144). -f rejects FIFOs/devices/dirs that would
-#       block or error on read; the size cap keeps a hostile/garbled multi-GB
-#       "release" file from being slurped into the caller's memory by
-#       `read -r`. The byte count is read from stat (metadata only — the file
-#       content is NEVER read before the cap is applied, so a hostile multi-GB
-#       file is rejected without wc having to consume it), falling back to wc
-#       when stat is unavailable. Empty files deliberately PASS (legacy
-#       markers like arch-release are legitimately empty — presence is the
-#       signal; empty content files simply yield no ID and defer). Symlinks
-#       are rejected outright (see body). When both stat and wc are
-#       unavailable the cap is still enforced by a bounded read of max+1
-#       chars (not bytes — see body) and the file is never slurped whole.
+#       max_bytes (default 262144). -f rejects FIFOs/devices/dirs (and symlinks
+#       to them) that would block or error on read; the size cap keeps a
+#       hostile/garbled multi-GB "release" file from being slurped into the
+#       caller's memory by `read -r`. The byte count is read from stat (metadata
+#       only — the file content is NEVER read before the cap is applied, so a
+#       hostile multi-GB file is rejected without wc having to consume it),
+#       falling back to wc when stat is unavailable. Empty files deliberately
+#       PASS (legacy markers like arch-release are legitimately empty —
+#       presence is the signal; empty content files simply yield no ID and
+#       defer). Symlinks to a regular readable file are accepted (systemd-style
+#       /etc/os-release -> ../usr/lib/os-release, and distro layouts where the
+#       os-release or legacy marker is a symlink); -f/-r and the size cap apply
+#       to the resolved target. When both stat and wc are unavailable the cap is
+#       still enforced by a bounded read of max+1 chars (not bytes — see body)
+#       and the file is never slurped whole.
 _os_file_ok() {
     local f="$1" max="${2:-262144}" bytes _os_cap_probe
     [ -f "$f" ] && [ -r "$f" ] || return 1
-    # A symlink is rejected outright: a release marker an attacker with /etc
-    # write could point anywhere, and following it opens a TOCTOU window
-    # between this check and the later read. These paths are never legitimately
-    # symlinks (Debian's /etc/os-release is a real file, not a link).
-    [ -L "$f" ] && return 1
     if [ -n "$_OS_STAT" ]; then
         bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1
         bytes="${bytes//[!0-9]/}"
@@ -1749,12 +1747,11 @@ _os_detect_container() {
     ce="$(_os_file_probe /run/.containerenv)"
     # /.dockerenv is probed with a bare -f, NOT _os_file_ok, and that is
     # deliberate: its presence is the whole signal and its content is never
-    # read, so there is no check-then-read window for _os_file_ok's symlink
-    # rejection to close. Routing a presence-only test through _os_file_ok
-    # would add a size cap and a symlink ban that protect nothing here while
-    # risking a false `none` on a host that links the marker. The rule in this
-    # function: a path we READ goes through _os_file_ok (see $ce below); a path
-    # we only test for existence does not.
+    # read, so there is no check-then-read window to close. Routing a
+    # presence-only test through _os_file_ok would add a size cap that protects
+    # nothing here while risking a false `none` on an odd host layout. The rule
+    # in this function: a path we READ goes through _os_file_ok (see $ce below);
+    # a path we only test for existence does not.
     if [ -f "$df" ]; then
         OS_CONTAINER=docker
     elif _os_file_ok "$ce" 4096; then
