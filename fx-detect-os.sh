@@ -1144,6 +1144,18 @@ _os_sanitize_display() {
     # keeps the per-byte cost constant and the whole pass linear.
     local _CHUNK=4096 rest="$s" piece
     local LC_ALL=C
+    # Bulk fast path: a chunk made only of allowlisted ASCII and well-formed
+    # UTF-8 is accepted with ONE regex match plus a few global substitutions,
+    # instead of a bash-level decision per byte. The shape grammar already
+    # rejects overlongs, surrogates and codepoints past U+10FFFF; the C1 /
+    # format-control / noncharacter policy is applied afterwards by exact
+    # byte-pattern removals. Each removal deletes a COMPLETE sequence, so a
+    # valid string stays aligned and no new sequence can be formed.
+    local _ascii='[A-Za-z0-9 ._:/,+=()@%^-]'
+    local _seq=$'[\xC2-\xDF][\x80-\xBF]'
+    _seq+=$'|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF][\x80-\xBF]|\xED[\x80-\x9F][\x80-\xBF]'
+    _seq+=$'|\xF0[\x90-\xBF][\x80-\xBF][\x80-\xBF]|[\xF1-\xF3][\x80-\xBF][\x80-\xBF][\x80-\xBF]|\xF4[\x80-\x8F][\x80-\xBF][\x80-\xBF]'
+    local _utf8_re="^(${_ascii}|${_seq})+$"
     _os_byte_table
     while [ -n "$rest" ]; do
         piece="${rest:0:$_CHUNK}"
@@ -1183,6 +1195,17 @@ _os_sanitize_display() {
                 rest="${rest:1}"
                 have=$(( have + 1 ))
             done
+        fi
+        # Whole chunk well-formed? Keep it in one pass (see _utf8_re above).
+        if [[ $piece =~ $_utf8_re ]]; then
+            piece="${piece//$'\xC2'[$'\x80'-$'\x9F']/}"                 # C1 controls
+            piece="${piece//$'\xE2\x80'[$'\x8B'-$'\x8F']/}"            # U+200B-200F
+            piece="${piece//$'\xE2\x80'[$'\xAA'-$'\xAE']/}"            # U+202A-202E
+            piece="${piece//$'\xE2\x81'[$'\xA0'-$'\xAF']/}"            # U+2060-206F
+            piece="${piece//$'\xEF\xBF'[$'\xBE'-$'\xBF']/}"            # U+FFFE/U+FFFF
+            piece="${piece//[$'\xF0'-$'\xF4'][$'\x80'-$'\xBF']$'\xBF'[$'\xBE'-$'\xBF']/}"  # astral noncharacters
+            out+="$piece"
+            continue
         fi
         i=0
         while [ "$i" -lt "${#piece}" ]; do
