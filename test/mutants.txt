@@ -44,7 +44,7 @@ B05~_os_redact~drop the pass-2a exported array/assoc component scan~assoc|array|
 B06~_os_redact~reverse the value sort to shortest-first (longest no longer wins)~longest|residu|prefix|multi-line~while (( j >= 0 && ${#current} > ${#vals[j]} )); do~while (( j >= 0 && ${#current} < ${#vals[j]} )); do~
 
 # --- C: _os_file_ok — DoS bound and symlink policy ----------------------------
-C01~_os_file_ok~stop rejecting symlinks~symlink~    [ -L "$f" ] && return 1~    : # mutant: symlink check removed~
+C01~_os_file_ok~reject symlinks again (old policy)~symlink|systemd-style~    [ -f "$f" ] && [ -r "$f" ] || return 1~    [ -f "$f" ] && [ -r "$f" ] || return 1; [ -L "$f" ] && return 1~
 C02~_os_file_ok~raise the byte cap 262144 -> 1GiB~cap|oversize|R18-C2~max="${2:-262144}"~max="${2:-1073741824}"~
 C03~_os_file_ok~reject empty files instead of allowing them~empty|0-byte|absent|defer~bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1~bytes="$("$_OS_STAT" -c %s "$f" 2>/dev/null)" || return 1; [ -n "$bytes" ] || return 1
 
